@@ -1614,12 +1614,48 @@ section generates a new :class:`URL` instance.
    A new URL with *scheme*, *host* and *port* parts only.
    *user*, *password*, *path*, *query* and *fragment* are removed.
 
+   The host and port use the normalized site identity shared with
+   :meth:`URL.is_same_origin`: a port equal to the scheme default (``80``
+   for ``http`` and ``ws``, ``443`` for ``https`` and ``wss``, ``21`` for
+   ``ftp``) is omitted and trailing dots of the host are removed. This
+   makes ``http://api:80`` and ``http://api`` produce equal origins, which
+   gives connection pools and per-site rate limiting one stable key per
+   site.
+
+   .. versionchanged:: 1.26
+
+      ``origin()`` normalizes the default port and trailing host dots in
+      the returned authority instead of keeping an explicit default port.
+
    .. doctest::
 
       >>> URL('http://example.com/path/to?arg#frag').origin()
       URL('http://example.com')
       >>> URL('http://user:pass@example.com/path').origin()
       URL('http://example.com')
+      >>> URL('http://api:80').origin()
+      URL('http://api')
+
+.. method:: URL.is_same_origin(other)
+
+   Return ``True`` when *other* is a :class:`URL` with the same normalized
+   scheme, host and port identity as this URL. The identity is the one
+   shared with :meth:`URL.origin`, so an explicit default port and
+   equivalent host spellings do not split one site into separate keys:
+
+   .. doctest::
+
+      >>> URL('http://api:80').is_same_origin(URL('http://api'))
+      True
+      >>> URL('ws://api:80').is_same_origin(URL('ws://api'))
+      True
+      >>> URL('http://api').is_same_origin(URL('https://api'))
+      False
+
+   The scheme stays part of the identity, so ``http`` and ``https``, or
+   ``ws`` and ``http``, are different origins.
+
+   .. versionadded:: 1.26
 
 .. method:: URL.relative()
 

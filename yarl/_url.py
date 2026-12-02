@@ -29,6 +29,7 @@ from multidict import MultiDict, MultiDictProxy, istr
 from propcache.api import under_cached_property as cached_property
 
 from ._parse import (
+    DEFAULT_PORTS,
     EMPTY_AUTHORITY,
     EMPTY_FRAGMENT,
     EMPTY_QUERY,
@@ -42,6 +43,7 @@ from ._parse import (
     check_zone_id,
     has_dot_prefix,
     make_netloc,
+    origin_identity,
     query_to_pairs,
     split_netloc,
     split_netloc_rfc,
@@ -103,7 +105,6 @@ if TYPE_CHECKING:
     from pydantic_core import CoreSchema
 
 
-DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443, "ftp": 21}
 USES_RELATIVE = frozenset(uses_relative)
 _SCHEME_CHARS = frozenset(scheme_chars)
 
@@ -245,6 +246,7 @@ class _InternalURLCache(TypedDict, total=False):
     _order_key: tuple[str, str, str, str, str, int]
     _join_path: str
     _origin: "URL"
+    _origin_identity: tuple[str, str | None, int | None]
     absolute: bool
     hash: int
     scheme: str
@@ -1462,7 +1464,7 @@ class URL:
 
     def __getstate__(
         self,
-    ) -> tuple[SplitURLType, str, int] | tuple[SplitURLType, str, int, str]:
+    ) -> tuple[Any, ...]:
         # Return a plain tuple rather than a ``SplitResult``. Constructing a
         # ``SplitResult`` via ``tuple.__new__`` skips its ``__init__`` and on
         # Python 3.15+ leaves ``_keep_empty`` unset, which breaks pickling: the
@@ -1474,14 +1476,27 @@ class URL:
         # ignore trailing items of the state. What join() reads for "http:g"
         # (see _special_authority_url()) or for a relative reference with
         # "\\" (see _backslashes()) goes last, when there is one.
-        if (join_path := self._cache.get("_join_path")) is not None:
-            return (self._val, self._mode.value, self._empty, join_path)
-        return (self._val, self._mode.value, self._empty)
+        # The cached origin identity (see _origin_identity) is carried as the
+        # final item so a pickle round trip keeps the warmed criterion; the
+        # fourth slot stays the join path, with an explicit None placeholder
+        # when only the identity is present.
+        state: list[Any] = [self._val, self._mode.value, self._empty]
+        join_path = self._cache.get("_join_path")
+        if join_path is not None:
+            state.append(join_path)
+        origin_identity = self._cache.get("_origin_identity")
+        if origin_identity is not None:
+            if len(state) == 3:
+                state.append(None)
+            state.append(origin_identity)
+        return tuple(state)
 
     def __setstate__(
         self,
         # ``(val,)`` or ``(val, mode)`` from older releases,
         # ``(val, mode, empty)``, ``(val, mode, empty, join_path)``, or the
+        # five-item ``(val, mode, empty, join_path_or_None, origin_identity)``
+        # shape written by current releases, or the
         # legacy default style
         # ``(None, {"_val": val})``.
         state: tuple[Any, ...],
@@ -1499,7 +1514,11 @@ class URL:
                 if rest[1:]:
                     empty = rest[1]
                     if rest[2:]:
-                        cache["_join_path"] = rest[2]
+                        join_path = rest[2]
+                        if join_path is not None:
+                            cache["_join_path"] = join_path
+                    if len(rest) >= 4 and rest[3] is not None:
+                        cache["_origin_identity"] = rest[3]
         self._scheme, self._netloc, self._path, self._query, self._fragment = val
         self._empty = empty
         self._cache = cache
@@ -1558,9 +1577,49 @@ class URL:
 
         user, password, path, query and fragment are removed.
 
+        The host and port use the normalized site identity shared with
+        :meth:`is_same_origin`: a port equal to the scheme default
+        (``:80`` for ``http`` and ``ws``, ``:443`` for ``https`` and
+        ``wss``, ``:21`` for ``ftp``) is omitted and trailing dots of the
+        host are removed, so ``URL('http://api:80').origin()`` is equal
+        to ``URL('http://api').origin()``.
+
+        .. doctest::
+
+            >>> URL('http://user:pass@api:80/path?x=1#f').origin()
+            URL('http://api')
+
         """
         # TODO: add a keyword-only option for keeping user/pass maybe?
         return self._origin
+
+    def is_same_origin(self, other: "URL") -> bool:
+        """Return whether *other* is the same site origin as this URL.
+
+        The comparison uses the normalized ``(scheme, host, port)``
+        identity shared with :meth:`origin`, so an explicit default port
+        and equivalent host spellings do not split one site into
+        different keys: ``http://api:80`` and ``http://api`` compare
+        equal, as do ``ws://api:80`` and ``ws://api``. The scheme stays
+        part of the identity, so ``http`` and ``https`` (and ``ws`` and
+        ``http``) are different origins.
+
+        The identity is cached on the URL, and the result is suitable as
+        the key of a connection pool or a per-site rate limiter.
+
+        .. doctest::
+
+            >>> URL('http://api:80').is_same_origin(URL('http://api'))
+            True
+            >>> URL('http://api').is_same_origin(URL('https://api'))
+            False
+
+        """
+        if not isinstance(other, URL):
+            raise TypeError(
+                f"other must be a yarl.URL instance, got {type(other).__name__}"
+            )
+        return self._origin_identity == other._origin_identity
 
     @property
     def _cmp_empty(self) -> int:
@@ -1607,22 +1666,39 @@ class URL:
         )
 
     @cached_property
+    def _origin_identity(self) -> tuple[str, str | None, int | None]:
+        """The normalized ``(scheme, host, port)`` site identity.
+
+        Shared by :meth:`origin` and :meth:`is_same_origin` so the two
+        answers to "which site is this" never disagree about default
+        ports or host normalization.
+        """
+        return origin_identity(self._scheme, self.raw_host, self.explicit_port)
+
+    @cached_property
     def _origin(self) -> "URL":
         """Return an URL with scheme, host and port parts only.
 
         user, password, path, query and fragment are removed.
         """
-        if not (netloc := self._netloc):
+        if not self._netloc:
             raise ValueError("URL should be absolute")
-        if not (scheme := self._scheme):
+        if not self._scheme:
             raise ValueError("URL should have scheme")
-        if "@" in netloc:
-            # The host is None for an authority without one ("user@:8080").
-            encoded_host = self.host_subcomponent or ""
-            netloc = make_netloc(None, None, encoded_host, self.explicit_port)
-        elif not self._path and not self._query and not self._fragment:
-            if not self._empty:
-                return self
+        scheme, host, port = self._origin_identity
+        # An authority with an empty host but a port ("sc://:8080" or
+        # "user@:8080" in RFC 3986 mode) has raw_host None; render the
+        # empty host so make_netloc keeps the leading ":port".
+        netloc = make_netloc(None, None, host if host is not None else "", port)
+        if (
+            not self._path
+            and not self._query
+            and not self._fragment
+            and not self._empty
+            and self._netloc == netloc
+        ):
+            # The URL is already a canonical origin, so reuse it.
+            return self
         return from_parts(scheme, netloc, "", "", "", self._mode)
 
     def relative(self) -> "URL":

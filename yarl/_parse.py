@@ -21,6 +21,56 @@ UNSAFE_URL_BYTES_TO_REMOVE = ["\t", "\r", "\n"]
 # WHATWG mode "//" is written out even when the authority is missing.
 SPECIAL_SCHEMES = frozenset({"http", "https", "ws", "wss", "ftp", "file"})
 
+# Default ports for schemes that carry an authority, per RFC 3986
+# section 3.2.3 and the WHATWG special schemes. ``ws`` and ``wss`` use the
+# same default ports as ``http`` and ``https``. This table is the single
+# source of truth for default-port normalization; URL.origin() and
+# URL.is_same_origin() build their shared host-port identity from it, and
+# the construction and rendering paths reuse it as well.
+DEFAULT_PORTS: dict[str, int] = {
+    "http": 80,
+    "https": 443,
+    "ws": 80,
+    "wss": 443,
+    "ftp": 21,
+}
+
+
+def canonical_host_subcomponent(raw_host: str | None) -> str | None:
+    """Return the canonical host subcomponent for a site identity.
+
+    Trailing dots of an FQDN are removed (they are valid DNS but break
+    host comparison and TLS validation) and IP literals keep their
+    brackets, matching ``URL.host_port_subcomponent``. The host must
+    already be percent/IDNA encoded, as ``raw_host`` is.
+    """
+    if raw_host is None:
+        return None
+    host = raw_host.rstrip(".") if raw_host[-1] == "." else raw_host
+    if ":" in host and host[-1] != "]":
+        # An IPv6 address is stored without brackets by split_netloc().
+        return f"[{host}]"
+    return host
+
+
+def origin_identity(
+    scheme: str, raw_host: str | None, explicit_port: int | None
+) -> tuple[str, str | None, int | None]:
+    """Return the normalized ``(scheme, host, port)`` identity of a site.
+
+    The explicit default port is folded into the absent port, so
+    ``http://api:80`` and ``http://api`` share an identity and can serve
+    as one connection-pool or rate-limit key. A port that is not the
+    scheme default is kept.
+    """
+    host = canonical_host_subcomponent(raw_host)
+    if explicit_port is not None and explicit_port == DEFAULT_PORTS.get(scheme):
+        port: int | None = None
+    else:
+        port = explicit_port
+    return scheme, host, port
+
+
 # IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ), RFC 3986
 # section 3.2.2; the "v" is case-insensitive.
 IP_FUTURE_RE = re.compile(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+")

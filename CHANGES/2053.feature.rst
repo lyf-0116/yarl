@@ -1,0 +1,9 @@
+Added :meth:`URL.is_same_origin() <yarl.URL.is_same_origin>` to compare
+two URLs by their normalized site identity, and made
+:meth:`URL.origin() <yarl.URL.origin>` use the same normalization. A
+port equal to the scheme default is now folded into the absent port in
+the origin identity, so ``http://api:80`` and ``http://api`` compare as
+the same origin and share one connection pool or rate limit key; the
+``ws`` and ``wss`` schemes use the same default ports as ``http`` and
+``https``, and trailing dots in the host are normalized as well.
+-- by :user:`lyf-0116`.

@@ -79,6 +79,12 @@ def test_origin() -> None:
 def test_origin_is_equal_to_self() -> None:
     url = URL("http://example.com:8888")
     assert url.origin() == url
+    # A default port is normalized away in the origin identity, so an
+    # explicit default port and the implicit one yield the same origin.
+    assert URL("http://example.com:80").origin() == URL("http://example.com")
+    assert (
+        URL("http://example.com:80").origin() == URL("http://example.com:80").origin()
+    )
 
 
 def test_origin_with_no_auth() -> None:
